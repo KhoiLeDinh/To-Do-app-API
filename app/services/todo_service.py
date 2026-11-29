@@ -1,7 +1,9 @@
 from fastapi import HTTPException, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from app.core.security import decrypt_text, encrypt_text
 from app.core.time import to_utc, utcnow
+from app.core.idempotency import hash_payload, IdempotencyGuard
 from app.models.todo import Todo
 from app.models.users import User
 from app.schemas.todo import TodoCreate, TodoResponse, TodoUpdate
@@ -38,20 +40,26 @@ def _set_cached_todo(cache_key: str, todos: list[TodoResponse]) -> None:
     except redis.RedisError:
         pass
 
-def _invalidate_user_todo_cache(user_id: int) -> None:
+def _invalidate_user_todo_cache(
+    user_id: int,
+    client: redis.Redis | None = None,
+) -> None:
+    target_redis = client if client is not None else redis_client
+    if target_redis is None:
+        return
     try:
         pattern = f"todos:user:{user_id}:*"
-        keys = list(redis_client.scan_iter(match=pattern))
+        keys = list(target_redis.scan_iter(match=pattern))
         if keys:
-            redis_client.delete(*keys)
+            target_redis.delete(*keys)
     except redis.RedisError:
-        pass            
+        pass           
 
 def _to_todo_response(todo: Todo) -> TodoResponse:
     return TodoResponse(
         id=todo.id,
         title=decrypt_text(todo.title) or "",
-        description=todo.description,
+        description=decrypt_text(todo.description),
         deadline=todo.deadline,
         created_at=todo.created_at,
         completed=todo.completed,
@@ -64,23 +72,60 @@ def _get_owned_todo(todo_id: int, current_user: User, db: Session) -> Todo:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item not found")
     return todo 
 
-def create_todo_item(payload: TodoCreate, current_user: User, db: Session) -> TodoResponse:
+def _persist_todo_in_db(payload: TodoCreate, current_user: User, db: Session) -> Todo:
     deadline_utc = to_utc(payload.deadline)
     is_past = deadline_utc < utcnow() if deadline_utc is not None else False
 
-    new_todo = Todo(
+    todo = Todo(
         title=encrypt_text(payload.title),
-        description=encrypt_text(payload.description),
+        description=encrypt_text(payload.description) if payload.description is not None else None,
         deadline=deadline_utc,
         completed=False,
         past_deadline=is_past,
         user_id=current_user.id,
     )
-    db.add(new_todo)
+    db.add(todo)
     db.commit()
-    db.refresh(new_todo)
+    db.refresh(todo)
+    return todo
+
+
+def create_todo_item(
+    payload: TodoCreate,
+    current_user: User,
+    db: Session,
+    redis_client: redis.Redis | None,
+    idempotency_key: str | None = None,
+) -> TodoResponse | JSONResponse:
+    if not idempotency_key:
+        created = _persist_todo_in_db(payload=payload, current_user=current_user, db=db)
+        _invalidate_user_todo_cache(current_user.id, client=redis_client)
+        return _to_todo_response(created)
+
+    payload_hash = hash_payload(payload.model_dump(mode="json"))
+    redis_key = f"idem:post_todos:{current_user.id}:{idempotency_key}"
+
+    guard = IdempotencyGuard(
+        redis_client=redis_client,
+        redis_key=redis_key,
+        payload_hash=payload_hash,
+    )
+
+    replayed = guard.begin()
+    if replayed is not None:
+        return replayed
+
+    try:
+        created = _persist_todo_in_db(payload=payload, current_user=current_user, db=db)
+    except Exception:
+        db.rollback()
+        guard.release()
+        raise
+
     _invalidate_user_todo_cache(current_user.id)
-    return _to_todo_response(new_todo)
+    body = _to_todo_response(created).model_dump(mode="json")
+    guard.save_result(status_code=status.HTTP_201_CREATED, body=body)
+    return JSONResponse(status_code=status.HTTP_201_CREATED, content=body)
 
 def list_todo_items(
         current_user: User,
@@ -142,7 +187,7 @@ def update_todo_item(
     if payload.title is not None:
         todo.title = encrypt_text(payload.title)
     if payload.description is not None:
-        todo.description = encrypt_text(payload.title)
+        todo.description = encrypt_text(payload.description)
     if payload.deadline is not None:
         deadline_utc = to_utc(payload.deadline)
         todo.deadline = deadline_utc
@@ -152,7 +197,7 @@ def update_todo_item(
 
     db.commit()
     db.refresh(todo)
-    _invalidate_user_todo_cache(current_user.id)
+    _invalidate_user_todo_cache(current_user.id, client=redis_client)
     return _to_todo_response(todo)
 
 def delete_todo_item(
@@ -164,4 +209,4 @@ def delete_todo_item(
     db.delete(todo)
     db.commit()
 
-    _invalidate_user_todo_cache(current_user.id)
+    _invalidate_user_todo_cache(current_user.id, client=redis_client)
